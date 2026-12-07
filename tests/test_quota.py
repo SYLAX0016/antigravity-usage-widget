@@ -242,7 +242,7 @@ def test_fetch_usage_auth_error(monkeypatch: pytest.MonkeyPatch) -> None:
         stdout="",
         stderr="Error: Please sign in to view account usage.",
     )
-    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: fake_proc)
+    monkeypatch.setattr(quota, "_run_agy_command", lambda *a, **kw: fake_proc)
     with pytest.raises(quota.AgyAuthError):
         quota.fetch_usage()
 
@@ -253,7 +253,7 @@ def test_fetch_usage_timeout_expired(monkeypatch: pytest.MonkeyPatch) -> None:
     def _raise_timeout(*a, **kw):
         raise subprocess.TimeoutExpired(cmd=["agy", "usage", "--json"], timeout=5)
 
-    monkeypatch.setattr(subprocess, "run", _raise_timeout)
+    monkeypatch.setattr(quota, "_run_agy_command", _raise_timeout)
     with pytest.raises(quota.AgyTimeoutError):
         quota.fetch_usage(timeout=5)
 
@@ -265,7 +265,7 @@ def test_fetch_usage_context_deadline_exceeded(monkeypatch: pytest.MonkeyPatch) 
         stdout="",
         stderr="Error: retrieving quota summary: context deadline exceeded",
     )
-    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: fake_proc)
+    monkeypatch.setattr(quota, "_run_agy_command", lambda *a, **kw: fake_proc)
     with pytest.raises(quota.AgyTimeoutError):
         quota.fetch_usage()
 
@@ -286,10 +286,92 @@ def test_fetch_usage_success_strips_api_keys_and_caches(
             stderr="",
         )
 
-    monkeypatch.setattr(subprocess, "run", _fake_run)
+    monkeypatch.setattr(quota, "_run_agy_command", _fake_run)
     groups = quota.fetch_usage(timeout=60)
 
     assert len(groups) == 2
     assert "GEMINI_API_KEY" not in captured_kwargs["env"]
-    assert captured_kwargs["stdin"] is subprocess.DEVNULL
+    assert captured_kwargs["timeout"] == 60
     assert (isolated_appdata / "cache.json").exists()
+
+
+def test_run_via_subprocess_uses_hidden_window_flags(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: dict = {}
+
+    def _fake_subproc_run(cmd, **kw):
+        captured["cmd"] = cmd
+        captured.update(kw)
+        return subprocess.CompletedProcess(cmd, 0, stdout="{}", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", _fake_subproc_run)
+    monkeypatch.setattr(quota, "_run_on_hidden_desktop", lambda *a, **kw: None)
+
+    res = quota._run_agy_command(["agy.exe", "usage", "--json"], env={"A": "1"}, timeout=30)
+    assert res.returncode == 0
+    assert captured["stdin"] is subprocess.DEVNULL
+    if quota.sys.platform == "win32":
+        assert captured["creationflags"] == subprocess.CREATE_NO_WINDOW
+        si = captured["startupinfo"]
+        assert si.dwFlags & subprocess.STARTF_USESHOWWINDOW
+        assert si.wShowWindow == subprocess.SW_HIDE
+
+
+@pytest.mark.skipif(quota.sys.platform != "win32", reason="Windows-only hidden desktop isolation")
+def test_run_on_hidden_desktop_isolates_detached_and_new_console_children() -> None:
+    import ctypes
+    import os
+    import sys
+    from ctypes import wintypes
+
+    user32 = ctypes.windll.user32
+
+    def _visible_windows() -> set[int]:
+        found: set[int] = set()
+        wnd_proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+        def _cb(hwnd, _):
+            if user32.IsWindowVisible(hwnd):
+                found.add(int(hwnd))
+            return True
+
+        user32.EnumWindows(wnd_proc(_cb), 0)
+        return found
+
+    before = _visible_windows()
+    script = (
+        "import subprocess; "
+        "subprocess.run(['cmd.exe', '/c', 'echo DET'], creationflags=subprocess.DETACHED_PROCESS); "
+        "subprocess.run(['cmd.exe', '/c', 'echo CNC'], creationflags=subprocess.CREATE_NEW_CONSOLE); "
+        "print('HIDDEN_OK')"
+    )
+    res = quota._run_on_hidden_desktop(
+        [sys.executable, "-c", script],
+        env=dict(os.environ),
+        timeout=20,
+    )
+    after = _visible_windows()
+
+    assert res is not None
+    assert res.returncode == 0
+    assert "HIDDEN_OK" in res.stdout
+    assert after - before == set()
+
+
+@pytest.mark.skipif(quota.sys.platform != "win32", reason="Windows-only hidden desktop isolation")
+def test_run_on_hidden_desktop_missing_exe_and_timeout() -> None:
+    import os
+    import sys
+
+    with pytest.raises(FileNotFoundError):
+        quota._run_on_hidden_desktop(
+            ["C:\\nonexistent_dir_12345\\missing_agy.exe"],
+            env=dict(os.environ),
+            timeout=5,
+        )
+
+    with pytest.raises(subprocess.TimeoutExpired):
+        quota._run_on_hidden_desktop(
+            [sys.executable, "-c", "import time; time.sleep(10)"],
+            env=dict(os.environ),
+            timeout=1,
+        )

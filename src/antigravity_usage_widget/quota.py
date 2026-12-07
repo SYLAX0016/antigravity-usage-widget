@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import json
 import os
 import re
@@ -9,6 +10,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+from ctypes import wintypes
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -353,8 +356,349 @@ def _decode_json_output(stdout: str) -> dict[str, Any]:
     return parsed
 
 
+_DESKTOP_ALL_ACCESS = 0x000F01FF
+_CREATE_NO_WINDOW = 0x08000000
+_CREATE_UNICODE_ENVIRONMENT = 0x00000400
+_CREATE_SUSPENDED = 0x00000004
+_STARTF_USESHOWWINDOW = 0x00000001
+_STARTF_USESTDHANDLES = 0x00000100
+_SW_HIDE = 0
+_HANDLE_FLAG_INHERIT = 0x00000001
+_GENERIC_READ = 0x80000000
+_FILE_SHARE_READ = 0x00000001
+_FILE_SHARE_WRITE = 0x00000002
+_OPEN_EXISTING = 3
+_INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+_WAIT_OBJECT_0 = 0x00000000
+_WAIT_TIMEOUT = 0x00000102
+_ERROR_FILE_NOT_FOUND = 2
+_ERROR_PATH_NOT_FOUND = 3
+
+
+class _SECURITY_ATTRIBUTES(ctypes.Structure):
+    _fields_ = [
+        ("nLength", wintypes.DWORD),
+        ("lpSecurityDescriptor", wintypes.LPVOID),
+        ("bInheritHandle", wintypes.BOOL),
+    ]
+
+
+class _STARTUPINFOW(ctypes.Structure):
+    _fields_ = [
+        ("cb", wintypes.DWORD),
+        ("lpReserved", wintypes.LPWSTR),
+        ("lpDesktop", wintypes.LPWSTR),
+        ("lpTitle", wintypes.LPWSTR),
+        ("dwX", wintypes.DWORD),
+        ("dwY", wintypes.DWORD),
+        ("dwXSize", wintypes.DWORD),
+        ("dwYSize", wintypes.DWORD),
+        ("dwXCountChars", wintypes.DWORD),
+        ("dwYCountChars", wintypes.DWORD),
+        ("dwFillAttribute", wintypes.DWORD),
+        ("dwFlags", wintypes.DWORD),
+        ("wShowWindow", wintypes.WORD),
+        ("cbReserved2", wintypes.WORD),
+        ("lpReserved2", ctypes.POINTER(ctypes.c_byte)),
+        ("hStdInput", wintypes.HANDLE),
+        ("hStdOutput", wintypes.HANDLE),
+        ("hStdError", wintypes.HANDLE),
+    ]
+
+
+class _PROCESS_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("hProcess", wintypes.HANDLE),
+        ("hThread", wintypes.HANDLE),
+        ("dwProcessId", wintypes.DWORD),
+        ("dwThreadId", wintypes.DWORD),
+    ]
+
+
+def _run_via_subprocess(
+    cmd: list[str],
+    env: dict[str, str],
+    timeout: float,
+) -> subprocess.CompletedProcess[str]:
+    """Run ``cmd`` via ``subprocess.run`` with hidden console flags on Windows."""
+    kwargs: dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "capture_output": True,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "timeout": timeout,
+        "env": env,
+    }
+    if sys.platform == "win32":
+        si = subprocess.STARTUPINFO()
+        si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        si.wShowWindow = subprocess.SW_HIDE
+        kwargs["startupinfo"] = si
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", _CREATE_NO_WINDOW)
+    return subprocess.run(cmd, **kwargs)
+
+
+def _run_on_hidden_desktop(
+    cmd: list[str],
+    env: dict[str, str],
+    timeout: float,
+) -> subprocess.CompletedProcess[str] | None:
+    """Run ``cmd`` on a private hidden Win32 desktop so detached/new-console children stay invisible.
+
+    Returns ``None`` if a hidden desktop cannot be created so the caller can
+    fall back to :func:`_run_via_subprocess`.
+    """
+    if sys.platform != "win32":
+        return None
+
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    user32.CreateDesktopW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.LPCWSTR,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.LPVOID,
+    ]
+    user32.CreateDesktopW.restype = wintypes.HANDLE
+    user32.CloseDesktop.argtypes = [wintypes.HANDLE]
+    user32.CloseDesktop.restype = wintypes.BOOL
+
+    kernel32.CreatePipe.argtypes = [
+        ctypes.POINTER(wintypes.HANDLE),
+        ctypes.POINTER(wintypes.HANDLE),
+        ctypes.POINTER(_SECURITY_ATTRIBUTES),
+        wintypes.DWORD,
+    ]
+    kernel32.CreatePipe.restype = wintypes.BOOL
+    kernel32.SetHandleInformation.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD]
+    kernel32.SetHandleInformation.restype = wintypes.BOOL
+    kernel32.CreateFileW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.POINTER(_SECURITY_ATTRIBUTES),
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    ]
+    kernel32.CreateFileW.restype = wintypes.HANDLE
+    kernel32.CreateProcessW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.LPWSTR,
+        wintypes.LPVOID,
+        wintypes.LPVOID,
+        wintypes.BOOL,
+        wintypes.DWORD,
+        wintypes.LPVOID,
+        wintypes.LPCWSTR,
+        ctypes.POINTER(_STARTUPINFOW),
+        ctypes.POINTER(_PROCESS_INFORMATION),
+    ]
+    kernel32.CreateProcessW.restype = wintypes.BOOL
+    kernel32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
+    kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+    kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+    kernel32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    kernel32.TerminateJobObject.restype = wintypes.BOOL
+    kernel32.ResumeThread.argtypes = [wintypes.HANDLE]
+    kernel32.ResumeThread.restype = wintypes.DWORD
+    kernel32.ReadFile.argtypes = [
+        wintypes.HANDLE,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+        wintypes.LPVOID,
+    ]
+    kernel32.ReadFile.restype = wintypes.BOOL
+    kernel32.CancelIoEx.argtypes = [wintypes.HANDLE, wintypes.LPVOID]
+    kernel32.CancelIoEx.restype = wintypes.BOOL
+    kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel32.WaitForSingleObject.restype = wintypes.DWORD
+    kernel32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    kernel32.TerminateProcess.restype = wintypes.BOOL
+    kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    desk_name = f"AntigravityUsageHidden_{os.getpid()}_{threading.get_ident()}"
+    hdesk = user32.CreateDesktopW(desk_name, None, None, 0, _DESKTOP_ALL_ACCESS, None)
+    if not hdesk:
+        return None
+
+    sa = _SECURITY_ATTRIBUTES(ctypes.sizeof(_SECURITY_ATTRIBUTES), None, True)
+    out_r, out_w = wintypes.HANDLE(), wintypes.HANDLE()
+    err_r, err_w = wintypes.HANDLE(), wintypes.HANDLE()
+    nul_h = wintypes.HANDLE()
+    hjob = wintypes.HANDLE()
+    pi = _PROCESS_INFORMATION()
+
+    def _safe_close(handle: Any) -> None:
+        val = handle.value if isinstance(handle, wintypes.HANDLE) else handle
+        if val and val != _INVALID_HANDLE_VALUE:
+            kernel32.CloseHandle(wintypes.HANDLE(val))
+
+    try:
+        if not kernel32.CreatePipe(ctypes.byref(out_r), ctypes.byref(out_w), ctypes.byref(sa), 0):
+            return None
+        if not kernel32.CreatePipe(ctypes.byref(err_r), ctypes.byref(err_w), ctypes.byref(sa), 0):
+            return None
+        kernel32.SetHandleInformation(out_r, _HANDLE_FLAG_INHERIT, 0)
+        kernel32.SetHandleInformation(err_r, _HANDLE_FLAG_INHERIT, 0)
+
+        nul_h = kernel32.CreateFileW(
+            "NUL",
+            _GENERIC_READ,
+            _FILE_SHARE_READ | _FILE_SHARE_WRITE,
+            ctypes.byref(sa),
+            _OPEN_EXISTING,
+            0,
+            None,
+        )
+        if not nul_h or nul_h == _INVALID_HANDLE_VALUE:
+            nul_h = wintypes.HANDLE()
+            return None
+
+        si = _STARTUPINFOW()
+        si.cb = ctypes.sizeof(_STARTUPINFOW)
+        si.lpDesktop = desk_name
+        si.dwFlags = _STARTF_USESHOWWINDOW | _STARTF_USESTDHANDLES
+        si.wShowWindow = _SW_HIDE
+        si.hStdInput = nul_h
+        si.hStdOutput = out_w
+        si.hStdError = err_w
+
+        cmdline = subprocess.list2cmdline(cmd)
+        env_block = (
+            "\0".join(
+                f"{k}={v}" for k, v in sorted(env.items(), key=lambda kv: kv[0].upper())
+            )
+            + "\0\0"
+        )
+        env_buf = ctypes.create_unicode_buffer(env_block)
+
+        creation_flags = _CREATE_NO_WINDOW | _CREATE_UNICODE_ENVIRONMENT | _CREATE_SUSPENDED
+        ok = kernel32.CreateProcessW(
+            None,
+            ctypes.create_unicode_buffer(cmdline),
+            None,
+            None,
+            True,
+            creation_flags,
+            env_buf,
+            None,
+            ctypes.byref(si),
+            ctypes.byref(pi),
+        )
+        last_err = ctypes.get_last_error()
+
+        # Close child-side handles in parent immediately so EOF is observed on exit.
+        _safe_close(out_w)
+        out_w = wintypes.HANDLE()
+        _safe_close(err_w)
+        err_w = wintypes.HANDLE()
+        _safe_close(nul_h)
+        nul_h = wintypes.HANDLE()
+
+        if not ok:
+            if last_err in (_ERROR_FILE_NOT_FOUND, _ERROR_PATH_NOT_FOUND):
+                raise FileNotFoundError(last_err, "Executable not found", cmd[0])
+            raise ctypes.WinError(last_err)
+
+        # Assign to a Job Object (without KILL_ON_JOB_CLOSE) so we can cleanly
+        # terminate the full process tree on timeout without interrupting normal exit.
+        hjob = kernel32.CreateJobObjectW(None, None)
+        if hjob:
+            if not kernel32.AssignProcessToJobObject(hjob, pi.hProcess):
+                _safe_close(hjob)
+                hjob = wintypes.HANDLE()
+
+        kernel32.ResumeThread(pi.hThread)
+
+        out_chunks: list[bytes] = []
+        err_chunks: list[bytes] = []
+
+        def _drain(handle_val: int, sink: list[bytes]) -> None:
+            buf = ctypes.create_string_buffer(4096)
+            read_n = wintypes.DWORD(0)
+            while (
+                kernel32.ReadFile(wintypes.HANDLE(handle_val), buf, 4096, ctypes.byref(read_n), None)
+                and read_n.value > 0
+            ):
+                sink.append(buf.raw[: read_n.value])
+
+        t_out = threading.Thread(target=_drain, args=(out_r.value, out_chunks), daemon=True)
+        t_err = threading.Thread(target=_drain, args=(err_r.value, err_chunks), daemon=True)
+        t_out.start()
+        t_err.start()
+
+        timeout_ms = int(max(1.0, float(timeout)) * 1000)
+        wait_res = kernel32.WaitForSingleObject(pi.hProcess, timeout_ms)
+        if wait_res == _WAIT_TIMEOUT:
+            if hjob:
+                kernel32.TerminateJobObject(hjob, 1)
+            else:
+                kernel32.TerminateProcess(pi.hProcess, 1)
+            kernel32.CancelIoEx(out_r, None)
+            kernel32.CancelIoEx(err_r, None)
+            t_out.join(timeout=1.0)
+            t_err.join(timeout=1.0)
+            raise subprocess.TimeoutExpired(
+                cmd=cmd,
+                timeout=timeout,
+                output=b"".join(out_chunks).decode("utf-8", errors="replace"),
+                stderr=b"".join(err_chunks).decode("utf-8", errors="replace"),
+            )
+
+        t_out.join(timeout=1.0)
+        if t_out.is_alive():
+            kernel32.CancelIoEx(out_r, None)
+            t_out.join(timeout=0.5)
+        t_err.join(timeout=1.0)
+        if t_err.is_alive():
+            kernel32.CancelIoEx(err_r, None)
+            t_err.join(timeout=0.5)
+
+        exit_code = wintypes.DWORD(0)
+        kernel32.GetExitCodeProcess(pi.hProcess, ctypes.byref(exit_code))
+        return subprocess.CompletedProcess(
+            args=cmd,
+            returncode=int(exit_code.value),
+            stdout=b"".join(out_chunks).decode("utf-8", errors="replace"),
+            stderr=b"".join(err_chunks).decode("utf-8", errors="replace"),
+        )
+    finally:
+        _safe_close(out_w)
+        _safe_close(err_w)
+        _safe_close(nul_h)
+        _safe_close(out_r)
+        _safe_close(err_r)
+        _safe_close(hjob)
+        _safe_close(pi.hThread)
+        _safe_close(pi.hProcess)
+        user32.CloseDesktop(hdesk)
+
+
+def _run_agy_command(
+    cmd: list[str],
+    env: dict[str, str],
+    timeout: float,
+) -> subprocess.CompletedProcess[str]:
+    """Execute ``cmd`` silently, isolating detached Windows children on a hidden desktop."""
+    if sys.platform == "win32":
+        result = _run_on_hidden_desktop(cmd, env, timeout)
+        if result is not None:
+            return result
+    return _run_via_subprocess(cmd, env, timeout)
+
+
 def fetch_usage(timeout: float = DEFAULT_TIMEOUT) -> list[dict[str, Any]]:
-    """Run ``agy usage --json`` without a console window, cache, and return groups."""
+    """Run ``agy usage --json`` without any visible console window, cache, and return groups."""
     agy_exe = find_agy_executable()
     if not agy_exe:
         raise AgyNotFoundError("agy CLI not found")
@@ -363,20 +707,8 @@ def fetch_usage(timeout: float = DEFAULT_TIMEOUT) -> list[dict[str, Any]]:
     for var in _API_KEY_ENV_VARS:
         env.pop(var, None)
 
-    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
-
     try:
-        proc = subprocess.run(
-            [agy_exe, "usage", "--json"],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout,
-            env=env,
-            creationflags=creationflags,
-        )
+        proc = _run_agy_command([agy_exe, "usage", "--json"], env=env, timeout=timeout)
     except FileNotFoundError as exc:
         raise AgyNotFoundError("agy CLI not found") from exc
     except subprocess.TimeoutExpired as exc:
