@@ -1,0 +1,295 @@
+"""Tests for quota parsing, reset formatting, caching, summary text, and agy error paths."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from datetime import datetime, timezone
+from pathlib import Path
+from unittest.mock import MagicMock
+
+import pytest
+
+from antigravity_usage_widget import paths, quota
+
+REAL_LIVE_PAYLOAD = {
+    "conversation_id": "",
+    "status": "SUCCESS",
+    "response": (
+        "Gemini Models\tWeekly Limit Remaining\t61%\t2026-12-12T23:27:40Z\n"
+        "Gemini Models\tFive Hour Limit Remaining\t74%\t2026-12-07T23:24:18Z\n"
+        "Claude and GPT models\tWeekly Limit Remaining\t0%\t2026-12-14T05:13:45Z\n"
+        "Claude and GPT models\tFive Hour Limit Remaining\tdisabled\t\n"
+    ),
+    "command": {
+        "name": "usage",
+        "data": {
+            "groups": [
+                {
+                    "name": "Gemini Models",
+                    "buckets": [
+                        {
+                            "id": "gemini-weekly",
+                            "name": "Weekly Limit Remaining",
+                            "window": "weekly",
+                            "remaining_fraction": 0.6051332950592041,
+                            "reset_time": "2026-12-12T23:27:40Z",
+                        },
+                        {
+                            "id": "gemini-5h",
+                            "name": "Five Hour Limit Remaining",
+                            "window": "5h",
+                            "remaining_fraction": 0.7390340566635132,
+                            "reset_time": "2026-12-07T23:24:18Z",
+                        },
+                    ],
+                },
+                {
+                    "name": "Claude and GPT models",
+                    "buckets": [
+                        {
+                            "id": "3p-weekly",
+                            "name": "Weekly Limit Remaining",
+                            "window": "weekly",
+                            "remaining_fraction": 0,
+                            "reset_time": "2026-12-14T05:13:45Z",
+                        },
+                        {
+                            "id": "3p-5h",
+                            "name": "Five Hour Limit Remaining",
+                            "window": "5h",
+                            "disabled": True,
+                            "remaining_fraction": 0,
+                        },
+                    ],
+                },
+            ]
+        },
+    },
+}
+
+
+@pytest.fixture
+def isolated_appdata(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    return tmp_path / paths.APP_DATA_FOLDER_NAME
+
+
+def test_parse_real_payload_and_disabled_bucket() -> None:
+    now = datetime(2026, 12, 7, 19, 50, 0, tzinfo=timezone.utc)
+    groups = quota.parse_usage_payload(REAL_LIVE_PAYLOAD, now=now)
+
+    assert len(groups) == 2
+
+    gemini = groups[0]
+    assert gemini["name"] == "Gemini Models"
+    assert len(gemini["buckets"]) == 2
+    assert gemini["buckets"][0] == {
+        "id": "gemini-weekly",
+        "label": "Weekly limit",
+        "percent": 61,
+        "fraction": pytest.approx(0.6051332950592041),
+        "reset_time": "2026-12-12T23:27:40Z",
+        "reset_text": "Resets in 5d 3h",
+    }
+    assert gemini["buckets"][1] == {
+        "id": "gemini-5h",
+        "label": "5h limit",
+        "percent": 74,
+        "fraction": pytest.approx(0.7390340566635132),
+        "reset_time": "2026-12-07T23:24:18Z",
+        "reset_text": "Resets in 3h 34m",
+    }
+
+    claude = groups[1]
+    assert claude["name"] == "Claude and GPT models"
+    # Disabled 5h bucket is omitted
+    assert len(claude["buckets"]) == 1
+    assert claude["buckets"][0]["id"] == "3p-weekly"
+    assert claude["buckets"][0]["percent"] == 0
+    assert claude["buckets"][0]["fraction"] == 0.0
+    assert claude["buckets"][0]["reset_text"] == "Resets in 6d 9h"
+
+
+def test_percent_half_up_formula_not_bankers_round() -> None:
+    # 0.005 -> int(0.5 + 0.5) == 1 (banker's round(0.5) would be 0!)
+    # 0.025 -> int(2.5 + 0.5) == 3 (banker's round(2.5) would be 2!)
+    payload = {
+        "groups": [
+            {
+                "name": "Rounding Check",
+                "buckets": [
+                    {"id": "b1", "window": "weekly", "remaining_fraction": 0.005},
+                    {"id": "b2", "window": "5h", "remaining_fraction": 0.025},
+                    {"id": "b3", "name": "Zero Limit", "remaining_fraction": 0.0},
+                    {"id": "b4", "name": "Full Limit", "remaining_fraction": 1.0},
+                ],
+            }
+        ]
+    }
+    groups = quota.parse_usage_payload(payload)
+    percents = [b["percent"] for b in groups[0]["buckets"]]
+    assert percents == [1, 3, 0, 100]
+
+
+def test_parse_more_than_two_groups() -> None:
+    payload = {
+        "command": {
+            "name": "usage",
+            "data": {
+                "groups": [
+                    {
+                        "name": "Gemini Models",
+                        "buckets": [
+                            {"id": "g-w", "window": "weekly", "remaining_fraction": 0.65},
+                            {"id": "g-5h", "window": "5h", "remaining_fraction": 0.93},
+                        ],
+                    },
+                    {
+                        "name": "Claude and GPT models",
+                        "buckets": [
+                            {"id": "c-w", "window": "weekly", "remaining_fraction": 0.50},
+                        ],
+                    },
+                    {
+                        "name": "Image Generation Models",
+                        "buckets": [
+                            {"id": "img-w", "window": "weekly", "remaining_fraction": 0.80},
+                        ],
+                    },
+                ]
+            },
+        }
+    }
+    groups = quota.parse_usage_payload(payload)
+    assert [g["name"] for g in groups] == [
+        "Gemini Models",
+        "Claude and GPT models",
+        "Image Generation Models",
+    ]
+    assert quota.summary_text(groups[:2]) == "Gemini 65% · 5h 93% | Claude/GPT 50%"
+    assert (
+        quota.summary_text(groups)
+        == "Gemini 65% · 5h 93% | Claude/GPT 50% | Image Generation 80%"
+    )
+
+
+def test_format_reset_in_epoch_1970_and_edge_cases() -> None:
+    now = datetime(2026, 12, 7, 12, 0, 0, tzinfo=timezone.utc)
+    assert quota.format_reset_in("1970-01-01T00:00:00Z", now=now) == ""
+    assert quota.format_reset_in("1969-12-31T23:59:59Z", now=now) == ""
+    assert quota.format_reset_in(None, now=now) == ""
+    assert quota.format_reset_in("", now=now) == ""
+    assert quota.format_reset_in("not-a-timestamp", now=now) == ""
+    assert quota.format_reset_in("2026-12-07T11:59:00Z", now=now) == "Resets soon"
+    assert quota.format_reset_in("2026-12-07T12:00:30Z", now=now) == "Resets in <1m"
+    assert quota.format_reset_in("2026-12-07T12:45:00Z", now=now) == "Resets in 45m"
+    assert quota.format_reset_in("2026-12-07T15:00:00Z", now=now) == "Resets in 3h"
+    assert quota.format_reset_in("2026-12-07T15:12:00Z", now=now) == "Resets in 3h 12m"
+    assert quota.format_reset_in("2026-12-09T12:00:00Z", now=now) == "Resets in 2d"
+    assert quota.format_reset_in("2026-12-09T16:30:00Z", now=now) == "Resets in 2d 4h"
+
+
+def test_parse_payload_clears_epoch_1970_reset_time() -> None:
+    payload = {
+        "groups": [
+            {
+                "name": "Gemini Models",
+                "buckets": [
+                    {
+                        "id": "g-w",
+                        "window": "weekly",
+                        "remaining_fraction": 0.0,
+                        "reset_time": "1970-01-01T00:00:00Z",
+                    }
+                ],
+            }
+        ]
+    }
+    groups = quota.parse_usage_payload(payload)
+    bucket = groups[0]["buckets"][0]
+    assert bucket["percent"] == 0
+    assert bucket["reset_time"] is None
+    assert bucket["reset_text"] == ""
+
+
+def test_cache_roundtrip_and_dynamic_reset_refresh(isolated_appdata: Path) -> None:
+    t0 = datetime(2026, 12, 7, 19, 50, 0, tzinfo=timezone.utc)
+    groups = quota.parse_usage_payload(REAL_LIVE_PAYLOAD, now=t0)
+    quota.save_cache(groups)
+
+    cache_file = isolated_appdata / "cache.json"
+    assert cache_file.exists()
+
+    # Load one day later: reset_text should dynamically update
+    t1 = datetime(2026, 12, 8, 19, 50, 0, tzinfo=timezone.utc)
+    loaded = quota.load_cache(now=t1)
+    assert len(loaded) == 2
+    assert loaded[0]["buckets"][0]["percent"] == 61
+    assert loaded[0]["buckets"][0]["reset_text"] == "Resets in 4d 3h"
+
+
+def test_fetch_usage_not_found(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(quota, "find_agy_executable", lambda: None)
+    with pytest.raises(quota.AgyNotFoundError):
+        quota.fetch_usage()
+
+
+def test_fetch_usage_auth_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(quota, "find_agy_executable", lambda: "agy.exe")
+    fake_proc = MagicMock(
+        returncode=1,
+        stdout="",
+        stderr="Error: Please sign in to view account usage.",
+    )
+    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: fake_proc)
+    with pytest.raises(quota.AgyAuthError):
+        quota.fetch_usage()
+
+
+def test_fetch_usage_timeout_expired(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(quota, "find_agy_executable", lambda: "agy.exe")
+
+    def _raise_timeout(*a, **kw):
+        raise subprocess.TimeoutExpired(cmd=["agy", "usage", "--json"], timeout=5)
+
+    monkeypatch.setattr(subprocess, "run", _raise_timeout)
+    with pytest.raises(quota.AgyTimeoutError):
+        quota.fetch_usage(timeout=5)
+
+
+def test_fetch_usage_context_deadline_exceeded(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(quota, "find_agy_executable", lambda: "agy.exe")
+    fake_proc = MagicMock(
+        returncode=1,
+        stdout="",
+        stderr="Error: retrieving quota summary: context deadline exceeded",
+    )
+    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: fake_proc)
+    with pytest.raises(quota.AgyTimeoutError):
+        quota.fetch_usage()
+
+
+def test_fetch_usage_success_strips_api_keys_and_caches(
+    isolated_appdata: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GEMINI_API_KEY", "dummy-key-should-be-stripped")
+    monkeypatch.setattr(quota, "find_agy_executable", lambda: "agy.exe")
+
+    captured_kwargs: dict = {}
+
+    def _fake_run(cmd, **kw):
+        captured_kwargs.update(kw)
+        return MagicMock(
+            returncode=0,
+            stdout=json.dumps(REAL_LIVE_PAYLOAD),
+            stderr="",
+        )
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+    groups = quota.fetch_usage(timeout=60)
+
+    assert len(groups) == 2
+    assert "GEMINI_API_KEY" not in captured_kwargs["env"]
+    assert captured_kwargs["stdin"] is subprocess.DEVNULL
+    assert (isolated_appdata / "cache.json").exists()

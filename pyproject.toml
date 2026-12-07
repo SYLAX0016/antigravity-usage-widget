@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "antigravity-usage-widget"
+version = "1.0.0"
+description = "Antigravity Usage: Windows desktop widget showing Antigravity quota via `agy usage --json`."
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+dependencies = ["Pillow>=10"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "pyinstaller>=6"]
+
+[project.gui-scripts]
+antigravity-usage = "antigravity_usage_widget.__main__:main"
+
+[tool.setuptools]
+packages = ["antigravity_usage_widget", "antigravity_usage_widget.assets"]
+
+[tool.setuptools.package-dir]
+"" = "src"
+"antigravity_usage_widget.assets" = "assets"
+
+[tool.setuptools.package-data]
+"antigravity_usage_widget.assets" = [
+    "app.ico",
+    "header_icon_14.png",
+    "header_icon_28.png",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
