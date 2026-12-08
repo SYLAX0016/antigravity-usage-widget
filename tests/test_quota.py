@@ -317,44 +317,131 @@ def test_run_via_subprocess_uses_hidden_window_flags(monkeypatch: pytest.MonkeyP
 
 
 @pytest.mark.skipif(quota.sys.platform != "win32", reason="Windows-only hidden desktop isolation")
-def test_run_on_hidden_desktop_isolates_detached_and_new_console_children() -> None:
+def test_run_on_hidden_desktop_isolates_detached_and_new_console_children(
+    tmp_path: Path,
+) -> None:
     import ctypes
     import os
     import sys
     from ctypes import wintypes
 
-    user32 = ctypes.windll.user32
+    def _current_desktop_name() -> str:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        kernel32.GetCurrentThreadId.argtypes = []
+        kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+        user32.GetThreadDesktop.argtypes = [wintypes.DWORD]
+        user32.GetThreadDesktop.restype = wintypes.HANDLE
+        user32.GetUserObjectInformationW.argtypes = [
+            wintypes.HANDLE,
+            ctypes.c_int,
+            wintypes.LPVOID,
+            wintypes.DWORD,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        user32.GetUserObjectInformationW.restype = wintypes.BOOL
 
-    def _visible_windows() -> set[int]:
-        found: set[int] = set()
-        wnd_proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        hdesk = user32.GetThreadDesktop(kernel32.GetCurrentThreadId())
+        assert hdesk
+        buf = ctypes.create_unicode_buffer(256)
+        needed = wintypes.DWORD(0)
+        ok = user32.GetUserObjectInformationW(
+            hdesk, 2, buf, ctypes.sizeof(buf), ctypes.byref(needed)
+        )
+        assert ok
+        return buf.value
 
-        def _cb(hwnd, _):
-            if user32.IsWindowVisible(hwnd):
-                found.add(int(hwnd))
-            return True
+    caller_desktop = _current_desktop_name()
+    assert caller_desktop
 
-        user32.EnumWindows(wnd_proc(_cb), 0)
-        return found
+    probe_script = tmp_path / "probe_desktop.py"
+    probe_script.write_text(
+        """import ctypes, sys
+from ctypes import wintypes
+from pathlib import Path
 
-    before = _visible_windows()
-    script = (
-        "import subprocess; "
-        "subprocess.run(['cmd.exe', '/c', 'echo DET'], creationflags=subprocess.DETACHED_PROCESS); "
-        "subprocess.run(['cmd.exe', '/c', 'echo CNC'], creationflags=subprocess.CREATE_NEW_CONSOLE); "
-        "print('HIDDEN_OK')"
+kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+user32 = ctypes.WinDLL("user32", use_last_error=True)
+kernel32.GetCurrentThreadId.argtypes = []
+kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+user32.GetThreadDesktop.argtypes = [wintypes.DWORD]
+user32.GetThreadDesktop.restype = wintypes.HANDLE
+user32.GetUserObjectInformationW.argtypes = [
+    wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)
+]
+user32.GetUserObjectInformationW.restype = wintypes.BOOL
+
+hdesk = user32.GetThreadDesktop(kernel32.GetCurrentThreadId())
+buf = ctypes.create_unicode_buffer(256)
+needed = wintypes.DWORD(0)
+assert user32.GetUserObjectInformationW(hdesk, 2, buf, ctypes.sizeof(buf), ctypes.byref(needed))
+Path(sys.argv[1]).write_text(buf.value, encoding="utf-8")
+""",
+        encoding="utf-8",
     )
+
+    det_file = tmp_path / "detached.txt"
+    cnc_file = tmp_path / "new_console.txt"
+
+    runner_script = tmp_path / "run_children.py"
+    runner_script.write_text(
+        f"""import ctypes, subprocess, sys
+from ctypes import wintypes
+
+kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+user32 = ctypes.WinDLL("user32", use_last_error=True)
+kernel32.GetCurrentThreadId.argtypes = []
+kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+user32.GetThreadDesktop.argtypes = [wintypes.DWORD]
+user32.GetThreadDesktop.restype = wintypes.HANDLE
+user32.GetUserObjectInformationW.argtypes = [
+    wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)
+]
+user32.GetUserObjectInformationW.restype = wintypes.BOOL
+
+hdesk = user32.GetThreadDesktop(kernel32.GetCurrentThreadId())
+buf = ctypes.create_unicode_buffer(256)
+needed = wintypes.DWORD(0)
+assert user32.GetUserObjectInformationW(hdesk, 2, buf, ctypes.sizeof(buf), ctypes.byref(needed))
+print("CHILD_DESKTOP=" + buf.value)
+
+probe = {str(probe_script)!r}
+subprocess.run(
+    [sys.executable, probe, {str(det_file)!r}],
+    check=True,
+    creationflags=subprocess.DETACHED_PROCESS,
+)
+subprocess.run(
+    [sys.executable, probe, {str(cnc_file)!r}],
+    check=True,
+    creationflags=subprocess.CREATE_NEW_CONSOLE,
+)
+""",
+        encoding="utf-8",
+    )
+
     res = quota._run_on_hidden_desktop(
-        [sys.executable, "-c", script],
+        [sys.executable, str(runner_script)],
         env=dict(os.environ),
-        timeout=20,
+        timeout=30,
     )
-    after = _visible_windows()
 
     assert res is not None
     assert res.returncode == 0
-    assert "HIDDEN_OK" in res.stdout
-    assert after - before == set()
+    child_lines = [
+        line.split("=", 1)[1].strip()
+        for line in res.stdout.splitlines()
+        if line.startswith("CHILD_DESKTOP=")
+    ]
+    assert len(child_lines) == 1
+    child_desktop = child_lines[0]
+    det_desktop = det_file.read_text(encoding="utf-8").strip()
+    cnc_desktop = cnc_file.read_text(encoding="utf-8").strip()
+
+    assert child_desktop.startswith("AntigravityUsageHidden_")
+    assert child_desktop != caller_desktop
+    assert det_desktop == child_desktop
+    assert cnc_desktop == child_desktop
 
 
 @pytest.mark.skipif(quota.sys.platform != "win32", reason="Windows-only hidden desktop isolation")
