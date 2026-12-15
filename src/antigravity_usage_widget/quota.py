@@ -282,27 +282,54 @@ def save_cache(groups: list[dict[str, Any]]) -> None:
         raise
 
 
-def load_cache(now: datetime | str | None = None) -> list[dict[str, Any]]:
-    """Load cached quota groups from ``cache.json``, refreshing ``reset_text``."""
+DEFAULT_CACHE_MAX_AGE_SECONDS = 1800.0
+
+
+def load_cache_entry(
+    now: datetime | str | None = None,
+    max_age_seconds: float = DEFAULT_CACHE_MAX_AGE_SECONDS,
+) -> dict[str, Any]:
+    """Load cached quota groups along with freshness metadata from ``cache.json``.
+
+    Returns ``{"groups": list, "updated_at": str | None, "age_seconds": float | None, "stale": bool}``.
+    ``stale`` is ``True`` if ``updated_at`` is missing/invalid, ``age_seconds > max_age_seconds``,
+    or any cached bucket has a valid ``reset_time <= now``.
+    """
+    now_dt = _parse_utc_datetime(now) if now is not None else datetime.now(timezone.utc)
+    if now_dt is None:
+        now_dt = datetime.now(timezone.utc)
+
+    empty: dict[str, Any] = {
+        "groups": [],
+        "updated_at": None,
+        "age_seconds": None,
+        "stale": True,
+    }
+
     path = _cache_path()
     if not path.exists():
-        return []
+        return empty
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError, TypeError):
-        return []
+        return empty
 
+    updated_at: str | None = None
     if isinstance(raw, dict):
         raw_groups = raw.get("groups")
+        raw_updated = raw.get("updated_at")
+        if isinstance(raw_updated, str) and raw_updated.strip():
+            updated_at = raw_updated.strip()
     elif isinstance(raw, list):
         raw_groups = raw
     else:
-        return []
+        return empty
 
     if not isinstance(raw_groups, list):
-        return []
+        return empty
 
     groups: list[dict[str, Any]] = []
+    any_reset_expired = False
     for grp in raw_groups:
         if not isinstance(grp, dict) or not isinstance(grp.get("buckets"), list):
             continue
@@ -316,24 +343,50 @@ def load_cache(now: datetime | str | None = None) -> list[dict[str, Any]]:
                 frac = 0.0
             percent = int(frac * 100 + 0.5)
             reset_time = b.get("reset_time")
-            reset_text = (
-                format_reset_in(reset_time, now=now)
-                if reset_time
-                else str(b.get("reset_text") or "")
-            )
+            reset_time_str = reset_time if isinstance(reset_time, str) else None
+            if reset_time_str:
+                reset_dt = _parse_utc_datetime(reset_time_str)
+                if reset_dt is not None and reset_dt.year > 1970 and reset_dt <= now_dt:
+                    any_reset_expired = True
+                reset_text = format_reset_in(reset_time_str, now=now_dt)
+            else:
+                reset_text = str(b.get("reset_text") or "")
             buckets.append(
                 {
                     "id": str(b.get("id") or ""),
                     "label": str(b.get("label") or "Limit"),
                     "percent": percent,
                     "fraction": frac,
-                    "reset_time": reset_time if isinstance(reset_time, str) else None,
+                    "reset_time": reset_time_str,
                     "reset_text": reset_text,
                 }
             )
         if buckets:
             groups.append({"name": str(grp.get("name") or "Models"), "buckets": buckets})
-    return groups
+
+    updated_dt = _parse_utc_datetime(updated_at)
+    age_seconds: float | None = None
+    if updated_dt is not None:
+        age_seconds = max(0.0, (now_dt - updated_dt).total_seconds())
+
+    stale = (
+        updated_at is None
+        or age_seconds is None
+        or age_seconds > float(max_age_seconds)
+        or any_reset_expired
+    )
+
+    return {
+        "groups": groups,
+        "updated_at": updated_at,
+        "age_seconds": age_seconds,
+        "stale": stale,
+    }
+
+
+def load_cache(now: datetime | str | None = None) -> list[dict[str, Any]]:
+    """Load cached quota groups from ``cache.json``, refreshing ``reset_text``."""
+    return load_cache_entry(now=now)["groups"]
 
 
 def _decode_json_output(stdout: str) -> dict[str, Any]:
@@ -419,6 +472,7 @@ def _run_via_subprocess(
     cmd: list[str],
     env: dict[str, str],
     timeout: float,
+    cwd: str | Path | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run ``cmd`` via ``subprocess.run`` with hidden console flags on Windows."""
     kwargs: dict[str, Any] = {
@@ -430,6 +484,8 @@ def _run_via_subprocess(
         "timeout": timeout,
         "env": env,
     }
+    if cwd is not None:
+        kwargs["cwd"] = str(cwd)
     if sys.platform == "win32":
         si = subprocess.STARTUPINFO()
         si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
@@ -443,6 +499,7 @@ def _run_on_hidden_desktop(
     cmd: list[str],
     env: dict[str, str],
     timeout: float,
+    cwd: str | Path | None = None,
 ) -> subprocess.CompletedProcess[str] | None:
     """Run ``cmd`` on a private hidden Win32 desktop so detached/new-console children stay invisible.
 
@@ -583,6 +640,7 @@ def _run_on_hidden_desktop(
         env_buf = ctypes.create_unicode_buffer(env_block)
 
         creation_flags = _CREATE_NO_WINDOW | _CREATE_UNICODE_ENVIRONMENT | _CREATE_SUSPENDED
+        cwd_str = str(cwd) if cwd is not None else None
         ok = kernel32.CreateProcessW(
             None,
             ctypes.create_unicode_buffer(cmdline),
@@ -591,7 +649,7 @@ def _run_on_hidden_desktop(
             True,
             creation_flags,
             env_buf,
-            None,
+            cwd_str,
             ctypes.byref(si),
             ctypes.byref(pi),
         )
@@ -684,17 +742,42 @@ def _run_on_hidden_desktop(
         user32.CloseDesktop(hdesk)
 
 
+def _agy_workspace_dir() -> Path:
+    """Return a clean empty workspace directory under AppData for ``agy`` subprocesses."""
+    workspace = app_data_dir() / "workspace"
+    workspace.mkdir(parents=True, exist_ok=True)
+    return workspace
+
+
 def _run_agy_command(
     cmd: list[str],
     env: dict[str, str],
     timeout: float,
+    cwd: str | Path | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Execute ``cmd`` silently, isolating detached Windows children on a hidden desktop."""
     if sys.platform == "win32":
-        result = _run_on_hidden_desktop(cmd, env, timeout)
+        result = _run_on_hidden_desktop(cmd, env, timeout, cwd=cwd)
         if result is not None:
             return result
-    return _run_via_subprocess(cmd, env, timeout)
+    return _run_via_subprocess(cmd, env, timeout, cwd=cwd)
+
+
+def _try_parse_valid_groups(stdout: str) -> list[dict[str, Any]] | None:
+    """Attempt to extract non-empty quota groups from ``stdout`` even after non-zero exit."""
+    try:
+        payload = _decode_json_output(stdout)
+    except AgyError:
+        return None
+    raw_status = payload.get("status")
+    if raw_status is not None and str(raw_status).strip():
+        if str(raw_status).strip().upper() != "SUCCESS":
+            return None
+    try:
+        groups = parse_usage_payload(payload)
+    except AgyError:
+        return None
+    return groups or None
 
 
 def fetch_usage(timeout: float = DEFAULT_TIMEOUT) -> list[dict[str, Any]]:
@@ -707,8 +790,15 @@ def fetch_usage(timeout: float = DEFAULT_TIMEOUT) -> list[dict[str, Any]]:
     for var in _API_KEY_ENV_VARS:
         env.pop(var, None)
 
+    workspace_dir = _agy_workspace_dir()
+
     try:
-        proc = _run_agy_command([agy_exe, "usage", "--json"], env=env, timeout=timeout)
+        proc = _run_agy_command(
+            [agy_exe, "usage", "--json"],
+            env=env,
+            timeout=timeout,
+            cwd=str(workspace_dir),
+        )
     except FileNotFoundError as exc:
         raise AgyNotFoundError("agy CLI not found") from exc
     except subprocess.TimeoutExpired as exc:
@@ -717,6 +807,11 @@ def fetch_usage(timeout: float = DEFAULT_TIMEOUT) -> list[dict[str, Any]]:
         raise AgyError(f"Failed to execute agy: {exc}") from exc
 
     if proc.returncode != 0:
+        recovered_groups = _try_parse_valid_groups(proc.stdout)
+        if recovered_groups:
+            save_cache(recovered_groups)
+            return recovered_groups
+
         detail = (proc.stderr or proc.stdout or "").strip()
         lower = detail.lower()
         if any(marker in lower for marker in _AUTH_ERROR_MARKERS):

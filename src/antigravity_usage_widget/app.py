@@ -9,7 +9,7 @@ import tkinter as tk
 from pathlib import Path
 from typing import Any
 
-from . import APP_NAME
+from . import APP_NAME, quota as _quota
 from .graphics import load_header_icon, ring_image
 from .paths import assets_dir
 from .quota import (
@@ -21,6 +21,8 @@ from .quota import (
     load_cache,
     summary_text,
 )
+
+load_cache_entry = getattr(_quota, "load_cache_entry", None)
 from .single_instance import release as release_single_instance
 from .state import clamp_geometry, load_state, save_state
 from .tray import TrayIcon
@@ -40,8 +42,10 @@ DEFAULT_LOGICAL_HEIGHT = 228
 MIN_LOGICAL_WIDTH = 225
 MIN_LOGICAL_HEIGHT = 185
 
-REFRESH_TIMEOUT_SEC = 120
+REFRESH_TIMEOUT_SEC = 90
 AUTO_REFRESH_INTERVAL_MS = 300_000  # 5 minutes
+RETRY_BACKOFF_MS: tuple[int, ...] = (10_000, 25_000)
+WATCHDOG_GRACE_SEC = 8
 
 # Dark minimalist palette matching the brand identity.
 BG_WINDOW = "#1F2023"
@@ -59,6 +63,7 @@ FG_BTN_HOVER = "#F1F3F4"
 FG_CLOSE_HOVER = "#F28B82"
 FG_LOADING_A = "#5EA84F"
 FG_LOADING_B = "#9CD68F"
+FG_STALE = "#D99B26"
 FG_ERROR = "#E07070"
 FG_GRIP = "#3A3D44"
 
@@ -114,6 +119,21 @@ def _short_error_message(exc: Exception) -> str:
     return "Failed to refresh usage"
 
 
+def _load_initial_cache() -> tuple[list[dict[str, Any]], bool]:
+    """Load cached groups and staleness via ``load_cache_entry`` with ``load_cache`` fallback."""
+    if callable(load_cache_entry):
+        try:
+            entry = load_cache_entry()
+        except Exception:
+            entry = None
+        if isinstance(entry, dict):
+            groups = entry.get("groups")
+            if isinstance(groups, list):
+                return groups, bool(entry.get("stale", False))
+    groups = load_cache()
+    return (groups if isinstance(groups, list) else []), False
+
+
 class UsageWidgetApp:
     """Main controller and Tkinter view for the Antigravity Usage desktop widget."""
 
@@ -157,8 +177,15 @@ class UsageWidgetApp:
         # Data & rendering state.
         self._groups: list[dict[str, Any]] = []
         self._error_message: str | None = None
+        self._last_error: str | None = None
         self._refreshing: bool = False
         self._initial_loading: bool = True
+        self._cache_stale: bool = False
+        self._stale_warning: bool = False
+        self._refresh_gen: int = 0
+        self._retry_count: int = 0
+        self._retry_after_id: str | None = None
+        self._watchdog_after_id: str | None = None
         self._pulse_step: int = 0
         self._pulse_after_id: str | None = None
         self._auto_refresh_after_id: str | None = None
@@ -199,10 +226,12 @@ class UsageWidgetApp:
             self._tray.start()
 
         # Load cached quota immediately if available.
-        cached = load_cache()
-        if cached:
-            self._groups = cached
+        cached_groups, cache_stale = _load_initial_cache()
+        self._cache_stale = bool(cache_stale) if cached_groups else False
+        if cached_groups:
+            self._groups = cached_groups
             self._render_body()
+            self._apply_refresh_idle_style()
             self._update_tray_tooltip()
         else:
             self._render_body()
@@ -342,8 +371,11 @@ class UsageWidgetApp:
                 lbl.configure(bg=hover_bg, fg=hover_fg)
 
         def _on_leave(_e):
-            if lbl is self._btn_refresh and self._refreshing:
-                lbl.configure(bg=BG_WINDOW)
+            if lbl is self._btn_refresh:
+                if self._refreshing:
+                    lbl.configure(bg=BG_WINDOW)
+                else:
+                    lbl.configure(bg=BG_WINDOW, fg=self._refresh_idle_fg())
             else:
                 lbl.configure(bg=BG_WINDOW, fg=FG_BTN)
 
@@ -835,6 +867,8 @@ class UsageWidgetApp:
             except Exception:
                 pass
             self._auto_refresh_after_id = None
+        self._cancel_retry()
+        self._cancel_watchdog()
 
         if self._visible_flag and not self._is_minimized:
             try:
@@ -883,6 +917,66 @@ class UsageWidgetApp:
         self.refresh()
         self._schedule_auto_refresh()
 
+    def _refresh_idle_fg(self) -> str:
+        if self._stale_warning or self._cache_stale:
+            return FG_STALE
+        return FG_BTN
+
+    def _apply_refresh_idle_style(self) -> None:
+        if self._refreshing:
+            return
+        try:
+            self._btn_refresh.configure(fg=self._refresh_idle_fg())
+        except Exception:
+            pass
+
+    def _cancel_retry(self) -> None:
+        if self._retry_after_id:
+            try:
+                self.root.after_cancel(self._retry_after_id)
+            except Exception:
+                pass
+            self._retry_after_id = None
+
+    def _schedule_retry(self) -> None:
+        if self._closing:
+            return
+        self._cancel_retry()
+        if self._retry_count >= len(RETRY_BACKOFF_MS):
+            return
+        delay_ms = RETRY_BACKOFF_MS[self._retry_count]
+        self._retry_count += 1
+        self._retry_after_id = self.root.after(delay_ms, self._on_retry_timer)
+
+    def _on_retry_timer(self) -> None:
+        self._retry_after_id = None
+        if self._closing:
+            return
+        self.refresh(_from_retry=True)
+
+    def _cancel_watchdog(self) -> None:
+        if self._watchdog_after_id:
+            try:
+                self.root.after_cancel(self._watchdog_after_id)
+            except Exception:
+                pass
+            self._watchdog_after_id = None
+
+    def _start_refresh_watchdog(self, gen: int) -> None:
+        self._cancel_watchdog()
+        watchdog_ms = int((REFRESH_TIMEOUT_SEC + WATCHDOG_GRACE_SEC) * 1000)
+        self._watchdog_after_id = self.root.after(
+            watchdog_ms, lambda g=gen: self._on_refresh_watchdog(g)
+        )
+
+    def _on_refresh_watchdog(self, gen: int) -> None:
+        self._watchdog_after_id = None
+        if self._closing or not self._refreshing or gen != self._refresh_gen:
+            return
+        # Advance generation so any late reply from the stuck worker is discarded.
+        self._refresh_gen += 1
+        self._on_refresh_error("Timeout", gen=self._refresh_gen)
+
     def _start_loading_indicator(self) -> None:
         self._pulse_step = 0
         self._tick_loading_indicator()
@@ -891,7 +985,7 @@ class UsageWidgetApp:
         if self._closing or not self._refreshing:
             self._pulse_after_id = None
             try:
-                self._btn_refresh.configure(fg=FG_BTN)
+                self._btn_refresh.configure(fg=self._refresh_idle_fg())
             except Exception:
                 pass
             return
@@ -911,7 +1005,7 @@ class UsageWidgetApp:
                 pass
             self._pulse_after_id = None
         try:
-            self._btn_refresh.configure(fg=FG_BTN)
+            self._btn_refresh.configure(fg=self._refresh_idle_fg())
         except Exception:
             pass
 
@@ -920,63 +1014,95 @@ class UsageWidgetApp:
             return
         if self._groups:
             tip = summary_text(self._groups) or APP_NAME
+            if self._stale_warning:
+                detail = self._last_error or "refresh failed"
+                tip = f"{tip} (stale · {detail})"
+            elif self._cache_stale:
+                tip = f"{tip} (stale)"
         elif self._error_message:
             tip = f"{APP_NAME} — {self._error_message}"
         else:
             tip = APP_NAME
         self._tray.set_tooltip(tip)
 
-    def refresh(self) -> None:
+    def refresh(self, *, _from_retry: bool = False) -> None:
         """Fetch fresh quota in a background worker thread without blocking Tk."""
         if self._refreshing or self._closing:
             return
+        self._cancel_retry()
+        if not _from_retry:
+            self._retry_count = 0
         self._refreshing = True
+        self._refresh_gen += 1
+        gen = self._refresh_gen
         self._start_loading_indicator()
+        self._start_refresh_watchdog(gen)
         if not self._groups:
             self._error_message = None
             self._render_body()
 
         worker = threading.Thread(
             target=self._refresh_worker,
+            args=(gen,),
             name="AntigravityUsageRefresh",
             daemon=True,
         )
         worker.start()
 
-    def _refresh_worker(self) -> None:
+    def _refresh_worker(self, gen: int) -> None:
         try:
             groups = fetch_usage(timeout=REFRESH_TIMEOUT_SEC)
-            self._dispatch(lambda g=groups: self._on_refresh_success(g))
+            self._dispatch(lambda g=groups, rgen=gen: self._on_refresh_success(g, gen=rgen))
         except Exception as exc:
             msg = _short_error_message(exc)
-            self._dispatch(lambda m=msg: self._on_refresh_error(m))
+            self._dispatch(lambda m=msg, rgen=gen: self._on_refresh_error(m, gen=rgen))
 
-    def _on_refresh_success(self, groups: list[dict[str, Any]]) -> None:
+    def _on_refresh_success(
+        self, groups: list[dict[str, Any]], *, gen: int | None = None
+    ) -> None:
         if self._closing:
             return
+        if gen is not None and gen != self._refresh_gen:
+            return
+        self._cancel_watchdog()
+        self._cancel_retry()
+        self._retry_count = 0
         self._initial_loading = False
         self._refreshing = False
-        self._stop_loading_indicator()
         if groups:
             self._groups = groups
             self._error_message = None
+            self._last_error = None
+            self._cache_stale = False
+            self._stale_warning = False
         elif not self._groups:
             self._error_message = "No usage data"
+        self._stop_loading_indicator()
         self._render_body()
         self._update_tray_tooltip()
 
-    def _on_refresh_error(self, message: str) -> None:
+    def _on_refresh_error(self, message: str, *, gen: int | None = None) -> None:
         if self._closing:
             return
+        if gen is not None and gen != self._refresh_gen:
+            return
+        self._cancel_watchdog()
         self._initial_loading = False
         self._refreshing = False
-        self._stop_loading_indicator()
+        self._last_error = message
         if self._groups:
-            # Keep cached data visible when a refresh fails.
+            # Keep cached data visible, but surface stale warning + fast retry.
+            self._stale_warning = True
+            self._stop_loading_indicator()
+            self._update_tray_tooltip()
+            self._schedule_retry()
             return
+        self._stale_warning = False
         self._error_message = message
+        self._stop_loading_indicator()
         self._render_body()
         self._update_tray_tooltip()
+        self._schedule_retry()
 
     def run(self) -> int:
         try:

@@ -10,7 +10,7 @@ if (-not (Test-Path $PyInstaller)) {
     if ($LASTEXITCODE -ne 0) { throw "pip install pyinstaller failed" }
 }
 
-$Version = "1.0.1"
+$Version = "1.0.2"
 Remove-Item -Recurse -Force build, dist -ErrorAction SilentlyContinue
 
 & $PyInstaller --noconfirm --clean --distpath dist --workpath build packaging\antigravity_usage.spec

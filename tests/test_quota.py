@@ -462,3 +462,166 @@ def test_run_on_hidden_desktop_missing_exe_and_timeout() -> None:
             env=dict(os.environ),
             timeout=1,
         )
+
+
+def test_fetch_usage_recovers_valid_json_on_nonzero_exit(
+    isolated_appdata: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(quota, "find_agy_executable", lambda: "agy.exe")
+
+    # Teardown timed out after printing valid SUCCESS JSON -> should recover & cache
+    monkeypatch.setattr(
+        quota,
+        "_run_agy_command",
+        lambda *a, **kw: MagicMock(
+            returncode=1,
+            stdout=json.dumps(REAL_LIVE_PAYLOAD),
+            stderr="Language server subsystem teardown timed out",
+        ),
+    )
+    groups = quota.fetch_usage(timeout=60)
+    assert len(groups) == 2
+    assert groups[0]["buckets"][0]["percent"] == 61
+    assert (isolated_appdata / "cache.json").exists()
+
+    # Non-zero exit with JSON lacking status field but containing valid groups -> also recovers
+    no_status_payload = {"groups": REAL_LIVE_PAYLOAD["command"]["data"]["groups"]}
+    monkeypatch.setattr(
+        quota,
+        "_run_agy_command",
+        lambda *a, **kw: MagicMock(
+            returncode=1,
+            stdout=json.dumps(no_status_payload),
+            stderr="teardown warning",
+        ),
+    )
+    recovered = quota.fetch_usage(timeout=60)
+    assert len(recovered) == 2
+
+    # Non-zero exit with status=ERROR JSON -> must NOT recover; raises error
+    err_payload = {
+        "status": "ERROR",
+        "command": REAL_LIVE_PAYLOAD["command"],
+    }
+    monkeypatch.setattr(
+        quota,
+        "_run_agy_command",
+        lambda *a, **kw: MagicMock(
+            returncode=1,
+            stdout=json.dumps(err_payload),
+            stderr="Error: retrieving quota summary: context deadline exceeded",
+        ),
+    )
+    with pytest.raises(quota.AgyTimeoutError):
+        quota.fetch_usage(timeout=60)
+
+    # Non-zero exit with empty groups -> must NOT recover; raises error
+    monkeypatch.setattr(
+        quota,
+        "_run_agy_command",
+        lambda *a, **kw: MagicMock(
+            returncode=1,
+            stdout=json.dumps({"status": "SUCCESS", "groups": []}),
+            stderr="Error: Please sign in to view account usage.",
+        ),
+    )
+    with pytest.raises(quota.AgyAuthError):
+        quota.fetch_usage(timeout=60)
+
+
+def test_load_cache_entry_fresh_and_stale_cases(isolated_appdata: Path) -> None:
+    # Missing cache file -> empty & stale
+    t_now = datetime(2026, 12, 7, 20, 0, 0, tzinfo=timezone.utc)
+    missing = quota.load_cache_entry(now=t_now)
+    assert missing == {
+        "groups": [],
+        "updated_at": None,
+        "age_seconds": None,
+        "stale": True,
+    }
+
+    groups = quota.parse_usage_payload(REAL_LIVE_PAYLOAD, now=t_now)
+    isolated_appdata.mkdir(parents=True, exist_ok=True)
+    cache_file = isolated_appdata / "cache.json"
+
+    # Fresh cache: updated 10 minutes ago, earliest reset_time is 2026-12-07T23:24:18Z
+    cache_file.write_text(
+        json.dumps({"updated_at": "2026-12-07T19:50:00Z", "groups": groups}),
+        encoding="utf-8",
+    )
+    fresh = quota.load_cache_entry(now=t_now, max_age_seconds=1800.0)
+    assert len(fresh["groups"]) == 2
+    assert fresh["updated_at"] == "2026-12-07T19:50:00Z"
+    assert fresh["age_seconds"] == pytest.approx(600.0)
+    assert fresh["stale"] is False
+
+    # Stale by age (> max_age_seconds)
+    old_now = datetime(2026, 12, 7, 20, 30, 0, tzinfo=timezone.utc)
+    stale_age = quota.load_cache_entry(now=old_now, max_age_seconds=1800.0)
+    assert stale_age["age_seconds"] == pytest.approx(2400.0)
+    assert stale_age["stale"] is True
+
+    # Stale by expired reset_time (even if updated_at is only 60s old!)
+    after_5h_reset = datetime(2026, 12, 7, 23, 25, 0, tzinfo=timezone.utc)
+    cache_file.write_text(
+        json.dumps({"updated_at": "2026-12-07T23:24:00Z", "groups": groups}),
+        encoding="utf-8",
+    )
+    stale_reset = quota.load_cache_entry(now=after_5h_reset, max_age_seconds=1800.0)
+    assert stale_reset["age_seconds"] == pytest.approx(60.0)
+    assert stale_reset["stale"] is True
+
+    # Stale when updated_at is missing
+    cache_file.write_text(json.dumps({"groups": groups}), encoding="utf-8")
+    stale_no_ts = quota.load_cache_entry(now=t_now, max_age_seconds=1800.0)
+    assert stale_no_ts["updated_at"] is None
+    assert stale_no_ts["age_seconds"] is None
+    assert stale_no_ts["stale"] is True
+    assert len(stale_no_ts["groups"]) == 2
+
+
+def test_fetch_usage_and_runners_pass_clean_workspace_cwd(
+    isolated_appdata: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(quota, "find_agy_executable", lambda: "agy.exe")
+
+    captured_agy_kw: dict = {}
+
+    def _fake_run_agy(cmd, **kw):
+        captured_agy_kw.update(kw)
+        return MagicMock(returncode=0, stdout=json.dumps(REAL_LIVE_PAYLOAD), stderr="")
+
+    monkeypatch.setattr(quota, "_run_agy_command", _fake_run_agy)
+    quota.fetch_usage(timeout=60)
+
+    expected_ws = isolated_appdata / "workspace"
+    assert expected_ws.is_dir()
+    assert captured_agy_kw["cwd"] == str(expected_ws)
+
+    # Fallback _run_via_subprocess forwards cwd to subprocess.run
+    captured_sub_kw: dict = {}
+
+    def _fake_subproc_run(cmd, **kw):
+        captured_sub_kw.update(kw)
+        return subprocess.CompletedProcess(cmd, 0, stdout="{}", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", _fake_subproc_run)
+    quota._run_via_subprocess(["agy.exe", "usage", "--json"], env={}, timeout=10, cwd=expected_ws)
+    assert captured_sub_kw["cwd"] == str(expected_ws)
+
+    # On Windows, _run_on_hidden_desktop runs child with lpCurrentDirectory == cwd
+    if quota.sys.platform == "win32":
+        import os
+        import sys
+
+        target_cwd = tmp_path / "clean_agy_ws"
+        target_cwd.mkdir()
+        res = quota._run_on_hidden_desktop(
+            [sys.executable, "-c", "import os; print(os.getcwd())"],
+            env=dict(os.environ),
+            timeout=15,
+            cwd=target_cwd,
+        )
+        assert res is not None
+        assert res.returncode == 0
+        assert Path(res.stdout.strip()).resolve() == target_cwd.resolve()
